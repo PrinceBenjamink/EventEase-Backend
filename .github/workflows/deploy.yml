@@ -1,0 +1,90 @@
+name: EventEase Backend CI/CD
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-southeast-2
+  ECR_REPOSITORY: eventease-backend
+  EC2_INSTANCE_ID: i-06d27e9776cf70eab
+  CONTAINER_NAME: eventease-backend
+  DOCKER_NETWORK: eventease-net
+
+jobs:
+  build-and-deploy:
+    name: Test, Docker Build, ECR Push & EC2 Deploy
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+          cache: "maven"
+
+      - name: Run Maven unit tests
+        run: mvn clean test -B
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::898952291765:role/GitHubActions-EventEase-Deploy
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push Docker image to ECR
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build \
+            -t "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" \
+            -t "$ECR_REGISTRY/$ECR_REPOSITORY:latest" .
+          docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+          docker push "$ECR_REGISTRY/$ECR_REPOSITORY:latest"
+
+      - name: Deploy container to EC2 via AWS SSM
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          cat << 'EOF' > /tmp/ssm-params.json
+          {
+            "commands": [
+              "set -e",
+              "aws ecr get-login-password --region ap-southeast-2 | docker login --username AWS --password-stdin __REGISTRY__",
+              "docker network create __NETWORK__ || true",
+              "docker pull __REGISTRY__/__REPO__:__TAG__",
+              "docker rm -f __CONTAINER__ || true",
+              "docker run -d --name __CONTAINER__ --restart unless-stopped --network __NETWORK__ -p 8080:8080 --env-file /opt/eventease/.env __REGISTRY__/__REPO__:__TAG__",
+              "docker image prune -f",
+              "for i in $(seq 1 30); do if curl -fsS http://127.0.0.1:8080/api/v1/health; then exit 0; fi; sleep 2; done",
+              "docker logs --tail 50 __CONTAINER__; exit 1"
+            ]
+          }
+          EOF
+          sed -i "s|__REGISTRY__|$ECR_REGISTRY|g; s|__REPO__|$ECR_REPOSITORY|g; s|__TAG__|$IMAGE_TAG|g; s|__NETWORK__|$DOCKER_NETWORK|g; s|__CONTAINER__|$CONTAINER_NAME|g" /tmp/ssm-params.json
+          CMD_ID=$(aws ssm send-command \
+            --instance-ids "$EC2_INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --parameters file:///tmp/ssm-params.json \
+            --query "Command.CommandId" \
+            --output text)
+          if ! aws ssm wait command-executed --command-id "$CMD_ID" --instance-id "$EC2_INSTANCE_ID"; then
+            aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$EC2_INSTANCE_ID" --output json
+            exit 1
+          fi
+          aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$EC2_INSTANCE_ID" --query "{Status:Status,Stdout:StandardOutputContent}" --output json
