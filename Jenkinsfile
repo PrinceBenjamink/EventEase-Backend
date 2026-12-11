@@ -25,7 +25,7 @@ pipeline {
         stage('3. SonarQube Scan') {
             steps {
                 withSonarQubeEnv('SonarQube') {
-                    sh 'mvn sonar:sonar -Dsonar.projectKey=eventease-backend -Dsonar.projectName="EventEase Backend"'
+                    sh 'mvn org.sonarsource.scanner.maven:sonar-maven-plugin:4.0.0.4121:sonar -Dsonar.projectKey=eventease-backend -Dsonar.projectName="EventEase Backend"'
                 }
             }
         }
